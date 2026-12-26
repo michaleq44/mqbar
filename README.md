@@ -7,3 +7,7 @@ the code by default spawns a pulseaudio ctl subprocess to listen for volume chan
 
 
 if you use NetworkManager, i highly suggest adding a dispatcher script that sends a signal (by default RTMIN+2) to the program, otherwise set a positive interval (I dont know about other managers, probably have similar functionality).
+
+i suggest to steer away from spawning subprocesses in the loop (the `pactl` persistent subprocess is not the best either but i really dont want to write any more ALSA boilerplate), 99% of the time what you want to do can be done in code.
+
+formatting changes are easily applicable in the `fmt` constant and the `mod_*` functions' `return` clauses
