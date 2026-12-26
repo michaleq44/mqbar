@@ -1,4 +1,7 @@
 # mqbar
+(i actually wasted my time on this, its not vibecoded. it runs on minimal resources but might have some problems. there are probably a lot of things like this (notably `dwmblocks`) but i decided i would write my own so i can easily customize it and it behaves exactly as i want it to)
+
+
 simple, kind of modular, lightweight status bar for dwm in C.
 modify `inc/main.h` for simple config, write your own modules in `src/modules.c` and `inc/modules.h`. you're also of course free to patch wherever you like :)
 
