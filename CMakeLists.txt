@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 4.4)
 project(mqbar C)
 
+option(WITH_ALSA "Enable ALSA volume listener" ON)
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
 endif()
@@ -10,16 +12,24 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(DEPS REQUIRED xcb alsa)
+pkg_check_modules(XCB REQUIRED xcb)
 
-include_directories(inc/)
-add_executable(mqbar src/main.c
-        inc/main.h
-        src/modules.c
-        inc/modules.h)
+set(SOURCES
+    src/main.c
+    src/modules.c
+)
 
-target_include_directories(mqbar PRIVATE ${DEPS_INCLUDE_DIRS})
-target_link_libraries(mqbar PRIVATE ${DEPS_LIBRARIES})
+add_executable(mqbar ${SOURCES})
+target_include_directories(mqbar PRIVATE inc ${XCB_INCLUDE_DIRS})
+target_link_libraries(mqbar PRIVATE ${XCB_LIBRARIES})
+
+if(WITH_ALSA)
+    pkg_check_modules(ALSA REQUIRED alsa)
+    target_sources(mqbar PRIVATE src/vol.c)
+    target_include_directories(mqbar PRIVATE ${ALSA_INCLUDE_DIRS})
+    target_link_libraries(mqbar PRIVATE ${ALSA_LIBRARIES})
+    target_compile_definitions(mqbar PRIVATE WITH_ALSA)
+endif()
 
 target_compile_options(mqbar PRIVATE
         -Wall -Wextra $<$<CONFIG:Release>:-march=native -flto>

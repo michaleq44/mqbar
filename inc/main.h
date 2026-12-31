@@ -7,6 +7,8 @@
 typedef int (*module_fn)(char* out, size_t len);
 struct Module {
     module_fn fn;
+    const char* prefix;
+    const char* suffix;
     unsigned int interval;
     int sig_offset;
     char cache[64];
@@ -19,19 +21,14 @@ typedef struct {
 
 void set_status(xcb_connection_t* cnn, const xcb_screen_t* scr, xcb_atoms_t atoms, const char* txt, size_t len);
 
+#define MODULE_ERROR_PLACEHOLDER "ERR"
+
 static struct Module bar[] = {
-    {.fn = mod_cpu, .interval = 1, .sig_offset = 0, .cache = {0}},
-    {.fn = mod_temp, .interval = 1, .sig_offset = 0, .cache = {0}},
-    {.fn = mod_mem, .interval = 1, .sig_offset = 0, .cache = {0}},
-    {.fn = mod_vol, .interval = 0, .sig_offset = 1, .cache = {0}},
-    {.fn = mod_net, .interval = 0, .sig_offset = 2, .cache = {0}},
-    {.fn = mod_bat, .interval = 10, .sig_offset = 0, .cache = {0}},
-    {.fn = mod_time, .interval = 1, .sig_offset = 0, .cache = {0}},
+    {.fn = mod_cpu, .prefix = "^f32^\01CPU: ", .suffix = " ", .interval = 1, .sig_offset = 0},
+    {.fn = mod_temp, .prefix = "", .suffix = " | ", .interval = 1, .sig_offset = 0},
+    {.fn = mod_mem, .prefix = "Mem: ", .suffix = " |\03 ", .interval = 1, .sig_offset = 0},
+    {.fn = mod_vol, .prefix = "Vol: ", .suffix = " \01| ", .interval = 0, .sig_offset = 1},
+    {.fn = mod_net, .prefix = "Network: ", .suffix = " | ", .interval = 0, .sig_offset = 2},
+    {.fn = mod_bat, .prefix = "Bat: ", .suffix = " | ", .interval = 10, .sig_offset = 0},
+    {.fn = mod_time, .prefix = "", .suffix = "^f100^", .interval = 1, .sig_offset = 0},
 };
-
-#define SUBSCRIBE_PACTL
-#define PACTL_SIG_OFFSET 1
-
-// cpu [temp] | mem | vol | net | bat | time
-const char* fmt = "^f32^\01CPU: %s %s | Mem: %s |\03 Vol: %s \01| Network: %s | Bat: %s | %s^f100^";
-#define FILL_FMT(buf) snprintf((buf), sizeof(buf), fmt, bar[0].cache, bar[1].cache, bar[2].cache, bar[3].cache, bar[4].cache, bar[5].cache, bar[6].cache)

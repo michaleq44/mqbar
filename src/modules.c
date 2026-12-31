@@ -7,13 +7,26 @@
 #include <string.h>
 #include <time.h>
 #include <stdbool.h>
-#include <alsa/asoundlib.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <linux/wireless.h>
+#include <limits.h>
 
 #include <modules.h>
+
+static int cpu_fd = -1;
+static int temp_fd = -1;
+static int mem_fd = -1;
+static int bat_fd = -1, ac_fd = -1;
+
+void close_fds() {
+    if (cpu_fd >= 0) close(cpu_fd);
+    if (temp_fd >= 0) close(temp_fd);
+    if (mem_fd >= 0) close(mem_fd);
+    if (bat_fd >= 0) close(bat_fd);
+    if (ac_fd >= 0) close(ac_fd);
+}
 
 static int open_k10temp_fd(void) {
     DIR *dir = opendir("/sys/class/hwmon");
@@ -25,7 +38,7 @@ static int open_k10temp_fd(void) {
     while ((entry = readdir(dir)) != NULL) {
         if (entry->d_name[0] == '.') continue;
 
-        char path[256];
+        char path[PATH_MAX];
         snprintf(path, sizeof(path), "/sys/class/hwmon/%s/name", entry->d_name);
 
         FILE *f = fopen(path, "r");
@@ -49,7 +62,7 @@ static int open_k10temp_fd(void) {
 }
 
 static bool is_iface_up(const char* iface) {
-    char path[256];
+    char path[PATH_MAX];
     snprintf(path, sizeof(path), "/sys/class/net/%s/operstate", iface);
 
     FILE *f = fopen(path, "r");
@@ -66,7 +79,7 @@ static bool is_iface_up(const char* iface) {
 }
 
 static bool is_iface_wireless(const char* iface) {
-    char path[256];
+    char path[PATH_MAX];
     snprintf(path, sizeof(path), "/sys/class/net/%s/wireless", iface);
 
     struct stat st;
@@ -98,19 +111,18 @@ static bool get_wifi_ssid(const char* iface, char* ssid, size_t ssid_len) {
 }
 
 int mod_cpu(char* out, size_t len) {
-    static int fd = -1;
     static uint64_t prev_idle = 0, prev_total = 0;
 
-    if (fd < 0) {
-        fd = open("/proc/stat", O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return -1;
+    if (cpu_fd < 0) {
+        cpu_fd = open("/proc/stat", O_RDONLY | O_CLOEXEC);
+        if (cpu_fd < 0) return -1;
     }
 
     char buf[256];
-    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    ssize_t n = pread(cpu_fd, buf, sizeof(buf) - 1, 0);
     if (n <= 0) {
-        close(fd);
-        fd = -1;
+        close(cpu_fd);
+        cpu_fd = -1;
         return -1;
     }
     buf[n] = '\0';
@@ -128,7 +140,7 @@ int mod_cpu(char* out, size_t len) {
     if (prev_total == 0) {
         prev_total = total;
         prev_idle = idle_all;
-        return snprintf(out, len, "0%%") < 0 ? -1 : 0;
+        return snprintf(out, len, CPU_USAGE_FMT, 0ul) < 0 ? -1 : 0;
     }
 
     uint64_t total_diff = total - prev_total;
@@ -136,25 +148,23 @@ int mod_cpu(char* out, size_t len) {
     prev_total = total;
     prev_idle = idle_all;
 
-    if (total_diff == 0) return snprintf(out, len, "0%%") < 0 ? -1 : 0;
+    if (total_diff == 0) return snprintf(out, len, CPU_USAGE_FMT, 0ul) < 0 ? -1 : 0;
 
     uint64_t usage = ((total_diff - idle_diff) * 100 + total_diff / 2) / total_diff;
-    return snprintf(out, len, "%lu%%", usage) < 0 ? -1 : 0;
+    return snprintf(out, len, CPU_USAGE_FMT, usage) < 0 ? -1 : 0;
 }
 
 int mod_temp(char* out, size_t len) {
-    static int fd = -1;
-
-    if (fd < 0) {
-        fd = open_k10temp_fd();
-        if (fd < 0) return -1;
+    if (temp_fd < 0) {
+        temp_fd = open_k10temp_fd();
+        if (temp_fd < 0) return -1;
     }
 
     char buf[32];
-    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    ssize_t n = pread(temp_fd, buf, sizeof(buf) - 1, 0);
     if (n <= 0) {
-        close(fd);
-        fd = -1;
+        close(temp_fd);
+        temp_fd = -1;
         return -1;
     }
     buf[n] = '\0';
@@ -163,24 +173,22 @@ int mod_temp(char* out, size_t len) {
     long celsius = milideg / 1000;
 
     if (celsius >= TEMP_CRITICAL) {
-        return snprintf(out, len, "^c#ff1100^[%ld\u00B0C]^d^", celsius) < 0 ? -1 : 0;
+        return snprintf(out, len, TEMP_CRITICAL_FMT, celsius) < 0 ? -1 : 0;
     }
-    return snprintf(out, len, "[%ld\u00B0C]", celsius) < 0 ? -1 : 0;
+    return snprintf(out, len, TEMP_NORMAL_FMT, celsius) < 0 ? -1 : 0;
 }
 
 int mod_mem(char* out, size_t len) {
-    static int fd = -1;
-
-    if (fd < 0) {
-        fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return -1;
+    if (mem_fd < 0) {
+        mem_fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+        if (mem_fd < 0) return -1;
     }
 
     char buf[256];
-    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    ssize_t n = pread(mem_fd, buf, sizeof(buf) - 1, 0);
     if (n <= 0) {
-        close(fd);
-        fd = -1;
+        close(mem_fd);
+        mem_fd = -1;
         return -1;
     }
     buf[n] = '\0';
@@ -213,67 +221,7 @@ int mod_mem(char* out, size_t len) {
     double used_gib = (double)used_kb / 1048576.0;
     double avail_gib = (double)mem_total / 1048576.0;
 
-    return snprintf(out, len, "%.1f/%.fG", used_gib, avail_gib) < 0 ? -1 : 0;
-}
-
-int mod_vol(char* out, size_t len) {
-    snd_mixer_t *handle = NULL;
-    snd_mixer_selem_id_t *sid = NULL;
-    snd_mixer_elem_t *elem = NULL;
-
-    if (snd_mixer_open(&handle, 0) < 0) return -1;
-    if (snd_mixer_attach(handle, "default") < 0) goto err;
-    if (snd_mixer_selem_register(handle, NULL, NULL) < 0) goto err;
-    if (snd_mixer_load(handle) < 0) goto err;
-
-    static const char *names[] = { "Master", "PCM", "Speaker", "Headphone", "Digital" };
-    snd_mixer_selem_id_alloca(&sid);
-    snd_mixer_selem_id_set_index(sid, 0);
-
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        snd_mixer_selem_id_set_name(sid, names[i]);
-        elem = snd_mixer_find_selem(handle, sid);
-        if (elem && snd_mixer_selem_has_playback_volume(elem))
-            break;
-        elem = NULL;
-    }
-    if (!elem) goto err;
-
-    static const snd_mixer_selem_channel_id_t chans[] = {
-        SND_MIXER_SCHN_FRONT_LEFT,
-        SND_MIXER_SCHN_MONO,
-        SND_MIXER_SCHN_FRONT_CENTER,
-    };
-    long min = 0, max = 0, vol = 0;
-    if (snd_mixer_selem_get_playback_volume_range(elem, &min, &max) < 0 || max <= min)
-        goto err;
-
-    bool got = false;
-    for (size_t i = 0; i < sizeof(chans) / sizeof(chans[0]); i++) {
-        if (snd_mixer_selem_get_playback_volume(elem, chans[i], &vol) == 0) {
-            got = true;
-            break;
-        }
-    }
-    if (!got) goto err;
-
-    int unmuted = 1;
-    if (snd_mixer_selem_has_playback_switch(elem)) {
-        if (snd_mixer_selem_get_playback_switch(elem, chans[0], &unmuted) < 0)
-            unmuted = 1;
-    }
-
-    snd_mixer_close(handle);
-
-    long pct = ((vol - min) * 100 + (max - min) / 2) / (max - min);
-
-    if (!unmuted)
-        return snprintf(out, len, "^c#77aabb^%ld%%^d^", pct) < 0 ? -1 : 0;
-    return snprintf(out, len, "%ld%%", pct) < 0 ? -1 : 0;
-
-err:
-    if (handle) snd_mixer_close(handle);
-    return -1;
+    return snprintf(out, len, MEM_USAGE_FMT, used_gib, avail_gib) < 0 ? -1 : 0;
 }
 
 int mod_net(char* out, size_t len) {
@@ -294,9 +242,9 @@ int mod_net(char* out, size_t len) {
                 eth_up = true;
                 break;
             }
-        } else if (wifi_iface[0] == '\0' && is_iface_wireless(name)) {
+        } else if (wifi_iface[0] == '\0' && strlen(name) < sizeof(wifi_iface) && is_iface_wireless(name)) {
             if (is_iface_up(name)) {
-                snprintf(wifi_iface, sizeof(wifi_iface), "%s", name);
+                memcpy(wifi_iface, name, strlen(name) + 1);
             }
         }
     }
@@ -304,22 +252,21 @@ int mod_net(char* out, size_t len) {
     closedir(dir);
 
     if (eth_up) {
-        return snprintf(out, len, "wired") < 0 ? -1 : 0;
+        return snprintf(out, len, NET_WIRED_FMT) < 0 ? -1 : 0;
     }
 
     if (wifi_iface[0] != '\0') {
         char ssid[IW_ESSID_MAX_SIZE + 1];
         if (get_wifi_ssid(wifi_iface, ssid, sizeof(ssid))) {
-            return snprintf(out, len, "%s", ssid) < 0 ? -1 : 0;
+            return snprintf(out, len, NET_CONNECTION_FMT, ssid) < 0 ? -1 : 0;
         }
-        return snprintf(out, len, "wireless") < 0 ? -1 : 0;
+        return snprintf(out, len, NET_WIRELESS_PLACEHOLDER_FMT) < 0 ? -1 : 0;
     }
 
-    return snprintf(out, len, "down") < 0 ? -1 : 0;
+    return snprintf(out, len, NET_DOWN_FMT) < 0 ? -1 : 0;
 }
 
 int mod_bat(char* out, size_t len) {
-    static int bat_fd = -1, ac_fd = -1;
     if (bat_fd < 0) {
         bat_fd = open(BAT_CAPACITY_PATH, O_RDONLY | O_CLOEXEC);
         if (bat_fd < 0) return -1;
@@ -348,12 +295,12 @@ int mod_bat(char* out, size_t len) {
     }
 
     if (ac_buf == '1') {
-        return snprintf(out, len, "^c#99ffaa^%lu%%^d^", bat) < 0 ? -1 : 0;
+        return snprintf(out, len, BAT_CHARGING_FMT, bat) < 0 ? -1 : 0;
     }
     if (bat < BAT_LOW) {
-        return snprintf(out, len, "^c#ff1100^%lu%%^d^", bat) < 0 ? -1 : 0;
+        return snprintf(out, len, BAT_UNPLUGGED_FMT, bat) < 0 ? -1 : 0;
     }
-    return snprintf(out, len, "^c#ff9999^%lu%%^d^", bat) < 0 ? -1 : 0;
+    return snprintf(out, len, BAT_LOW_FMT, bat) < 0 ? -1 : 0;
 }
 
 int mod_time(char* out, size_t len) {
@@ -367,7 +314,7 @@ int mod_time(char* out, size_t len) {
         return -1;
     }
 
-    if (strftime(out, len, TIME_FORMAT, &tm_info) == 0) {
+    if (strftime(out, len, TIME_FMT, &tm_info) == 0) {
         return -1;
     }
 

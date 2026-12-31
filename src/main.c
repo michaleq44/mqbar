@@ -10,11 +10,31 @@
 #include <time.h>
 #include <poll.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <sys/prctl.h>
-#include <sys/wait.h>
 
 #include <main.h>
+#ifdef WITH_ALSA
+#include <vol.h>
+#endif
+
+typedef struct {
+    module_fn target_fn;
+    void (*drain_fn)(void* ctx);
+    void *ctx;
+} FdWatch;
+
+static struct pollfd pfds[16];
+static FdWatch watches[16];
+static nfds_t nfds = 1;
+
+void bar_watch_fd(int fd, short events, module_fn target_fn, void (*drain_fn)(void *ctx), void *ctx) {
+    if (nfds >= 16) return;
+    pfds[nfds].fd = fd;
+    pfds[nfds].events = events;
+    watches[nfds].target_fn = target_fn;
+    watches[nfds].drain_fn = drain_fn;
+    watches[nfds].ctx = ctx;
+    nfds++;
+}
 
 static xcb_atoms_t init_atoms(xcb_connection_t* cnn) {
     xcb_atoms_t atoms = {XCB_ATOM_NONE, XCB_ATOM_NONE};
@@ -85,56 +105,25 @@ static void update_modules(uint64_t ticks, int target_sig_offset) {
 
 static void render_bar(xcb_connection_t* cnn, xcb_screen_t* scr, xcb_atoms_t atoms) {
     char status[512];
+    size_t offset = 0;
     status[0] = '\0';
 
-    FILL_FMT(status);
-    set_status(cnn, scr, atoms, status, sizeof(status));
-}
-
-#ifdef SUBSCRIBE_PACTL
-static int spawn_pactl(pid_t *out_pid) {
-    int pipefd[2];
-    if (pipe2(pipefd, O_CLOEXEC) < 0) return -1;
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return -1;
-    }
-
-    if (pid == 0) {
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
-
-        sigset_t empty;
-        sigemptyset(&empty);
-        sigprocmask(SIG_SETMASK, &empty, NULL);
-
-        dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[0]);
-        close(pipefd[1]);
-
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+    for (size_t i = 0; i < sizeof(bar)/sizeof(bar[0]); i++) {
+        int w;
+        if (bar[i].cache[0] == '\0') {
+            w = snprintf(status + offset, sizeof(status)-offset,
+                "%s%s%s", bar[i].prefix, MODULE_ERROR_PLACEHOLDER, bar[i].suffix);
+        } else {
+            w = snprintf(status + offset, sizeof(status)-offset,
+                "%s%s%s", bar[i].prefix, bar[i].cache, bar[i].suffix);
         }
 
-        setenv("LC_ALL", "C", 1);
-
-        execlp("pactl", "pactl", "subscribe", (char*)NULL);
-        _exit(127);
+        if (w < 0 || (size_t)w >= sizeof(status) - offset) break;
+        offset += (size_t)w;
     }
 
-    close(pipefd[1]);
-
-    int flags = fcntl(pipefd[0], F_GETFL, 0);
-    fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
-
-    if (out_pid) *out_pid = pid;
-    return pipefd[0];
+    set_status(cnn, scr, atoms, status, strlen(status));
 }
-#endif
 
 int main(void) {
     sigset_t mask;
@@ -157,6 +146,8 @@ int main(void) {
     xcb_connection_t *conn = xcb_connect(NULL, NULL);
     if (xcb_connection_has_error(conn)) {
         fprintf(stderr, "Cannot open display\n");
+        xcb_disconnect(conn);
+        close(sfd);
         return 1;
     }
     xcb_atoms_t atoms = init_atoms(conn);
@@ -170,19 +161,9 @@ int main(void) {
     render_bar(conn, screen, atoms);
     next_tick.tv_sec += 1;
 
-#ifdef SUBSCRIBE_PACTL
-    pid_t pactl_pid = -1;
-    int pactl_fd = spawn_pactl(&pactl_pid);
+    pfds[0].fd = sfd;
+    pfds[0].events = POLLIN;
 
-    struct pollfd pfds[2] = {
-        { .fd = sfd, .events = POLLIN },
-        { .fd = pactl_fd, .events = POLLIN }
-    };
-#else
-    struct pollfd pfds[1] = {
-        { .fd = sfd, .events = POLLIN }
-    };
-#endif
     while (1) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -190,9 +171,12 @@ int main(void) {
             (next_tick.tv_nsec - now.tv_nsec) / 1000000;
         if (timeout_ms < 0) timeout_ms = 0;
 
-        int ret = poll(pfds, 2, timeout_ms);
+        int ret = poll(pfds, nfds, timeout_ms);
 
         if (ret > 0) {
+            bool need_render = false;
+
+
             if (pfds[0].revents & POLLIN) {
                 struct signalfd_siginfo info;
                 while (read(sfd, &info, sizeof(info)) == sizeof(info)) {
@@ -206,34 +190,24 @@ int main(void) {
                     }
                 }
             }
-#ifdef SUBSCRIBE_PACTL
-            if (pfds[1].revents & (POLLIN | POLLHUP)) {
-                char buf[512];
-                bool vol_changed = false;
-                ssize_t n;
 
-                while ((n = read(pactl_fd, buf, sizeof(buf) - 1)) > 0) {
-                    buf[n] = '\0';
-                    if (strstr(buf, "Event 'change' on sink") != NULL) {
-                        vol_changed = true;
+            for (nfds_t w = 1; w < nfds; w++) {
+                if (pfds[w].revents != 0) {
+                    if (watches[w].drain_fn) {
+                        watches[w].drain_fn(watches[w].ctx);
+                    }
+                    for (size_t i = 0; i < sizeof(bar)/sizeof(bar[0]); i++) {
+                        if (bar[i].fn == watches[w].target_fn) {
+                            if (bar[i].fn(bar[i].cache, sizeof(bar[i].cache)) != 0) {
+                                bar[i].cache[0] = '\0';
+                            }
+                            need_render = true;
+                        }
                     }
                 }
-
-                if (vol_changed) {
-                    update_modules(ticks, PACTL_SIG_OFFSET);
-                    render_bar(conn, screen, atoms);
-                }
-
-                if (n == 0 || (pfds[1].revents & POLLHUP)) {
-                    close(pactl_fd);
-                    pactl_fd = -1;
-                    pfds[1].fd = -1;
-                    if (pactl_pid > 0) {
-                        waitpid(pactl_pid, NULL, WNOHANG);
-                        pactl_pid = -1;
-                    }
-                }
-#endif
+            }
+            if (need_render) {
+                render_bar(conn, screen, atoms);
             }
         } else if (ret == 0) {
             ticks++;
@@ -245,14 +219,10 @@ int main(void) {
 
 cleanup:
     set_status(conn, screen, atoms, "", 0);
-
-#ifdef SUBSCRIBE_PACTL
-    if (pactl_fd >= 0) close(pactl_fd);
-    if (pactl_pid > 0) {
-        kill(pactl_pid, SIGTERM);
-        waitpid(pactl_pid, NULL, 0);
-    }
+#ifdef WITH_ALSA
+    alsa_vol_close();
 #endif
+    close_fds();
 
     xcb_flush(conn);
     xcb_disconnect(conn);
